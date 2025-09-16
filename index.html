@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Single-Use Phone Export Inspector</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial;margin:0;background:#f3f4f6;color:#111}
+    header{background:#0f172a;color:#fff;padding:18px;text-align:center}
+    .wrap{max-width:1000px;margin:28px auto;background:#fff;padding:18px;border-radius:10px;box-shadow:0 6px 20px rgba(2,6,23,0.08)}
+    .controls{display:flex;gap:12px;flex-wrap:wrap}
+    input[type=file]{padding:8px}
+    button{padding:10px 14px;border-radius:8px;border:0;background:#0f172a;color:#fff;cursor:pointer}
+    .badge{display:inline-block;padding:6px 10px;border-radius:999px;background:#e2e8f0;color:#0f172a;margin-right:8px;font-weight:600}
+    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-top:16px}
+    .card{padding:12px;border-radius:8px;border:1px solid #e6eef8;background:#fcfeff}
+    table{width:100%;border-collapse:collapse}
+    th,td{padding:6px 8px;border-bottom:1px solid #edf2f7;text-align:left;font-size:13px}
+    .muted{color:#64748b;font-size:13px}
+    .danger{background:#fee2e2;color:#991b1b;padding:8px;border-radius:8px}
+    footer{font-size:13px;color:#64748b;margin-top:18px;text-align:center}
+  </style>
+</head>
+<body>
+  <header><h1>Single-Use Phone Export Inspector</h1></header>
+
+  <div class="wrap">
+    <div class="muted">This page runs entirely in your browser. Upload a phone export (ZIP or JSON). Nothing is uploaded to a server. After review, use <strong>Clear & Reset</strong> to remove data from memory.</div>
+
+    <div style="height:12px"></div>
+
+    <div class="controls">
+      <label class="badge">Single-Use</label>
+      <input id="fileInput" type="file" accept=".zip,application/json" />
+      <button id="processBtn">Process File</button>
+      <button id="clearBtn" style="background:#6b7280">Clear & Reset</button>
+    </div>
+
+    <div id="status" style="margin-top:12px"></div>
+
+    <div id="results" class="grid" style="margin-top:16px"></div>
+
+    <div id="rawArea" style="margin-top:14px"></div>
+
+    <footer>
+      Tip: create/export a JSON or ZIP with files like <code>contacts.json</code>, <code>sms.json</code>, <code>apps.json</code>, <code>photos.json</code>, then upload it.
+    </footer>
+  </div>
+
+  <!-- JSZip for ZIP parsing in browser -->
+  <script src="https://cdn.jsdelivr.net/npm/jszip@4.1.0/dist/index.min.js"></script>
+
+  <script>
+    // Safe, client-side extractor. Nothing leaves the browser.
+    const fileInput = document.getElementById('fileInput');
+    const processBtn = document.getElementById('processBtn');
+    const clearBtn = document.getElementById('clearBtn');
+    const status = document.getElementById('status');
+    const results = document.getElementById('results');
+    const rawArea = document.getElementById('rawArea');
+
+    let lastData = null; // ephemeral in-memory storage (cleared on Reset)
+
+    processBtn.addEventListener('click', async () => {
+      results.innerHTML = '';
+      rawArea.innerHTML = '';
+      status.innerHTML = '';
+      lastData = null;
+
+      const f = fileInput.files[0];
+      if(!f){ status.innerHTML = '<div class="danger">Please select a ZIP or JSON export file.</div>'; return; }
+
+      status.textContent = 'Reading file locally…';
+
+      try {
+        const textTypes = ['application/json','text/json','text/plain'];
+        if(textTypes.includes(f.type) || f.name.toLowerCase().endsWith('.json')){
+          const txt = await f.text();
+          const parsed = JSON.parse(txt);
+          await displayParsed({ parsed, name: f.name });
+          status.textContent = 'Done (local).';
+          lastData = parsed;
+          return;
+        }
+
+        if(f.name.toLowerCase().endsWith('.zip')){
+          status.textContent = 'Parsing ZIP (browser)…';
+          const arrayBuffer = await f.arrayBuffer();
+          const zip = await JSZip.loadAsync(arrayBuffer);
+          // expect files like contacts.json, sms.json, apps.json, photos.json
+          const filenames = Object.keys(zip.files);
+          const extracted = {};
+          for(const fname of filenames){
+            const lf = zip.files[fname];
+            // read small text files as text
+            if(lf.dir) continue;
+            const lower = fname.toLowerCase();
+            if(lower.endsWith('.json') || lower.endsWith('.txt')){
+              try {
+                const content = await lf.async('string');
+                // attempt JSON parse, otherwise plain text
+                try { extracted[fname] = JSON.parse(content); } catch(e){ extracted[fname] = content; }
+              } catch(e){
+                extracted[fname] = '[unreadable]';
+              }
+            } else {
+              // For other files (images), just note presence
+              extracted[fname] = '[binary file]';
+            }
+          }
+          await displayParsed({ parsed: extracted, name: f.name });
+          status.textContent = 'Done (local).';
+          lastData = extracted;
+          return;
+        }
+
+        status.innerHTML = '<div class="danger">Unsupported file type. Use a ZIP or JSON export.</div>';
+      } catch(err){
+        console.error(err);
+        status.innerHTML = '<div class="danger">Error processing file: ' + (err.message||err) + '</div>';
+      }
+    });
+
+    clearBtn.addEventListener('click', () => {
+      fileInput.value = '';
+      status.innerHTML = '';
+      results.innerHTML = '';
+      rawArea.innerHTML = '';
+      lastData = null;
+      // attempt to purge memory references
+      try { window.lastData = null; } catch(e){}
+      alert('Cleared local data. Refresh the page to be extra safe.');
+    });
+
+    async function displayParsed({ parsed, name }){
+      results.innerHTML = '';
+      rawArea.innerHTML = '';
+
+      const keys = Object.keys(parsed);
+      if(keys.length === 0){
+        // maybe parsed itself is a data object
+        if(typeof parsed === 'object'){
+          renderSection('Root object', parsed);
+        } else {
+          rawArea.innerHTML = `<div class="card"><pre>${escapeHtml(String(parsed)).slice(0,2000)}</pre></div>`;
+        }
+        return;
+      }
+
+      // Helpful summary panel (counts)
+      const summary = document.createElement('div');
+      summary.className = 'card';
+      const lines = ['<strong>Summary</strong>'];
+      for(const k of keys){
+        const v = parsed[k];
+        let count = '-';
+        if(Array.isArray(v)) count = v.length;
+        else if(typeof v === 'object') count = Object.keys(v).length;
+        else count = typeof v;
+        lines.push(`<div><small style="color:#475569">${escapeHtml(k)}</small> — <strong>${count}</strong></div>`);
+      }
+      summary.innerHTML = lines.join('');
+      results.appendChild(summary);
+
+      // Render notable sections if present
+      const lowerKeys = keys.map(k=>k.toLowerCase());
+      // common names
+      const cands = [
+        {hint:'contacts', match: lowerKeys.find(k=>k.includes('contact'))},
+        {hint:'sms', match: lowerKeys.find(k=>k.includes('sms')||k.includes('messages'))},
+        {hint:'apps', match: lowerKeys.find(k=>k.includes('app'))},
+        {hint:'photos', match: lowerKeys.find(k=>k.includes('photo')||k.includes('image'))},
+        {hint:'calllog', match: lowerKeys.find(k=>k.includes('call'))},
+      ];
+      for(const c of cands){
+        if(c.match){
+          renderSection(c.hint, parsed[c.match]);
+        }
+      }
+
+      // Render other files too
+      for(const k of keys){
+        const already = cands.some(c=>c.match === k);
+        if(already) continue;
+        renderSection(k, parsed[k]);
+      }
+
+      // Provide ability to download the extracted root as JSON (single-use export)
+      const dlBtn = document.createElement('button');
+      dlBtn.textContent = 'Download extracted JSON (local)';
+      dlBtn.style.marginTop = '12px';
+      dlBtn.onclick = ()=> {
+        const blob = new Blob([JSON.stringify(parsed,null,2)], {type:'application/json'});
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a'); a.href = url; a.download = (name||'export') + '.extracted.json';
+        document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+      };
+      results.appendChild(dlBtn);
+    }
+
+    function renderSection(title, data){
+      const card = document.createElement('div');
+      card.className = 'card';
+      const h = document.createElement('div');
+      h.innerHTML = `<strong>${escapeHtml(title)}</strong>`;
+      card.appendChild(h);
+
+      if(Array.isArray(data)){
+        const maxShow = 25;
+        const table = document.createElement('table');
+        const header = document.createElement('thead');
+        const body = document.createElement('tbody');
+        table.appendChild(header); table.appendChild(body);
+
+        if(data.length === 0){ body.innerHTML = '<tr><td>No items</td></tr>'; }
+        else {
+          // build columns from keys of first object
+          const sample = (typeof data[0] === 'object' && data[0] !== null) ? data[0] : null;
+          if(sample){
+            const cols = Object.keys(sample).slice(0,6);
+            header.innerHTML = '<tr>' + cols.map(c=>`<th>${escapeHtml(c)}</th>`).join('') + '</tr>';
+            data.slice(0,maxShow).forEach(item=>{
+              const row = document.createElement('tr');
+              for(const c of cols){
+                let v = item[c];
+                if(typeof v === 'object') v = JSON.stringify(v);
+                row.innerHTML += `<td>${escapeHtml(String(v||''))}</td>`;
+              }
+              body.appendChild(row);
+            });
+            if(data.length>maxShow){
+              const more = document.createElement('div');
+              more.className = 'muted';
+              more.style.marginTop = '8px';
+              more.textContent = `Showing ${maxShow} of ${data.length} items.`;
+              card.appendChild(table);
+              card.appendChild(more);
+              results.appendChild(card);
+            } else {
+              card.appendChild(table);
+              results.appendChild(card);
+            }
+          } else {
+            // plain array of strings
+            const ul = document.createElement('ul');
+            ul.style.maxHeight = '220px'; ul.style.overflow='auto';
+            data.slice(0,200).forEach(it => {
+              const li = document.createElement('li'); li.textContent = String(it); ul.appendChild(li);
+            });
+            card.appendChild(ul);
+            results.appendChild(card);
+          }
+        }
+      } else if(typeof data === 'object'){
+        const pre = document.createElement('pre');
+        pre.style.maxHeight = '300px'; pre.style.overflow='auto';
+        pre.textContent = JSON.stringify(data, null, 2);
+        card.appendChild(pre);
+        results.appendChild(card);
+      } else {
+        const p = document.createElement('div');
+        p.textContent = String(data).slice(0,2000);
+        card.appendChild(p);
+        results.appendChild(card);
+      }
+    }
+
+    function escapeHtml(s){ return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+  </script>
+</body>
+</html>
